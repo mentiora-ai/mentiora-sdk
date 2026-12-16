@@ -3,9 +3,12 @@
 import asyncio
 import importlib.metadata
 import logging
+import math
 import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlencode
 
@@ -141,6 +144,31 @@ class HttpClient:
         max_delay = min(10.0, float(2**attempt))
         return random.random() * max_delay
 
+    def _retry_after_delay(self, retry_after: str | None, attempt: int) -> float:
+        """Return seconds to wait for a Retry-After header (RFC 9110 section 10.2.3).
+
+        Accepts delay-seconds or an HTTP-date. Negative values and past dates
+        clamp to 0. Missing, unparseable or non-finite values use jittered backoff.
+        """
+        value = (retry_after or '').strip()
+        if value:
+            try:
+                seconds = float(value)
+            except ValueError:
+                try:
+                    when = parsedate_to_datetime(value)
+                except (TypeError, ValueError, IndexError):
+                    when = None
+                if when is not None:
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=UTC)
+                    seconds = (when - datetime.now(UTC)).total_seconds()
+                else:
+                    seconds = math.nan
+            if math.isfinite(seconds):
+                return max(0.0, seconds)
+        return self._calculate_backoff(attempt)
+
     def _extract_error_detail(self, response: httpx.Response) -> tuple[str | None, str | None, str]:
         """Try to extract structured error info from a JSON error response.
 
@@ -203,9 +231,8 @@ class HttpClient:
                             ctx,
                         )
                     if attempt < max_attempts - 1:
-                        retry_after = response.headers.get('retry-after')
-                        delay = (
-                            float(retry_after) if retry_after else self._calculate_backoff(attempt)
+                        delay = self._retry_after_delay(
+                            response.headers.get('retry-after'), attempt
                         )
                         sleep_fn(delay)
                         continue
@@ -342,9 +369,8 @@ class HttpClient:
                             ctx,
                         )
                     if attempt < max_attempts - 1:
-                        retry_after = response.headers.get('retry-after')
-                        delay = (
-                            float(retry_after) if retry_after else self._calculate_backoff(attempt)
+                        delay = self._retry_after_delay(
+                            response.headers.get('retry-after'), attempt
                         )
                         await sleep_fn(delay)
                         continue

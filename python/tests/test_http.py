@@ -1013,3 +1013,79 @@ async def test_delete_async_first_attempt_404_raises_error():
         assert exc_info.value.status_code == 404
         assert mock_client.delete.call_count == 1
         client.close()
+
+
+# Retry-After parsing on 429 (RFC 9110 section 10.2.3)
+
+_RETRY_AFTER_CASES = [
+    ('Wed, 21 Oct 2015 07:28:00 GMT', 'zero'),
+    ('Wed, 21 Oct 2015 07:28:00 -0000', 'zero'),
+    ('Fri, 31 Dec 2999 23:59:59 GMT', 'positive'),
+    ('not-a-date', 'backoff'),
+    ('nan', 'backoff'),
+    ('inf', 'backoff'),
+    ('-5', 'zero'),
+    ('2', 'two'),
+]
+
+
+def _check_retry_after_delay(delay, kind):
+    if kind == 'zero':
+        assert delay == 0.0
+    elif kind == 'two':
+        assert delay == 2.0
+    elif kind == 'positive':
+        assert delay > 0.0
+    else:
+        assert 0.0 <= delay <= 1.0
+
+
+def _retry_after_responses(header):
+    r429 = MagicMock()
+    r429.status_code = 429
+    r429.headers = {'retry-after': header}
+    ok = MagicMock()
+    ok.status_code = 200
+    ok.content = b'{"success": true}'
+    ok.json.return_value = {'success': True}
+    return r429, ok
+
+
+@pytest.mark.parametrize(('header', 'kind'), _RETRY_AFTER_CASES)
+@patch('mentiora.http.httpx.Client')
+@patch('time.sleep')
+def test_429_retry_after_values_sync(mock_sleep, mock_client_class, header, kind):
+    r429, ok = _retry_after_responses(header)
+    mock_client = MagicMock()
+    mock_client.post.side_effect = [r429, ok]
+    mock_client_class.return_value = mock_client
+
+    client = HttpClient('https://test.mentiora.ai', 'test-key', retries=3)
+    result = client.post('/x', {})
+
+    assert result.status == 200
+    assert mock_client.post.call_count == 2
+    mock_sleep.assert_called_once()
+    _check_retry_after_delay(mock_sleep.call_args[0][0], kind)
+    client.close()
+
+
+@pytest.mark.parametrize(('header', 'kind'), _RETRY_AFTER_CASES)
+async def test_429_retry_after_values_async(header, kind):
+    r429, ok = _retry_after_responses(header)
+    with (
+        patch('mentiora.http.httpx.AsyncClient') as mock_cls,
+        patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
+    ):
+        mock_async_client = AsyncMock()
+        mock_async_client.post = AsyncMock(side_effect=[r429, ok])
+        mock_cls.return_value = mock_async_client
+
+        client = HttpClient('https://test.mentiora.ai', 'test-key', retries=3)
+        result = await client.post_async('/x', {})
+
+        assert result.status == 200
+        assert mock_async_client.post.call_count == 2
+        mock_sleep.assert_awaited_once()
+        _check_retry_after_delay(mock_sleep.call_args[0][0], kind)
+        await client.aclose()
