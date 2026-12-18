@@ -959,3 +959,46 @@ def test_capture_content_false_omits_input_output(mentiora_client, mock_sync_ope
     # But metadata and other fields should still be present
     assert trace_event.type == 'llm'
     assert trace_event.model == 'gpt-4'
+
+
+def test_non_json_kwargs_still_reach_the_wire():
+    """A kwarg that is not JSON serializable (e.g. httpx.Timeout) must not drop the trace."""
+    import json
+
+    import httpx
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={'success': True})
+
+    client = MentioraClient(MentioraConfig(api_key='test-key', retries=0))
+    client._http_client._client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    mock_openai = MagicMock()
+    mock_openai.chat.completions.create = MagicMock(
+        return_value={
+            'id': 'chatcmpl-1',
+            'choices': [
+                {
+                    'index': 0,
+                    'message': {'role': 'assistant', 'content': 'Hi'},
+                    'finish_reason': 'stop',
+                }
+            ],
+            'model': 'gpt-4',
+        }
+    )
+    track_openai(mock_openai, TrackOpenAIOptions(mentiora_client=client))
+
+    mock_openai.chat.completions.create(
+        model='gpt-4',
+        messages=[{'role': 'user', 'content': 'Hello'}],
+        timeout=httpx.Timeout(10.0),
+    )
+
+    assert len(requests) == 1
+    sent = json.loads(requests[0].content)
+    assert sent['input']['model'] == 'gpt-4'
+    client.close()

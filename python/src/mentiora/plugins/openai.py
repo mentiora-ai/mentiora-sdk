@@ -5,6 +5,7 @@ Supports both sync (OpenAI) and async (AsyncOpenAI) clients,
 as well as streaming and non-streaming responses.
 """
 
+import json
 import logging
 from datetime import UTC, datetime
 from functools import wraps
@@ -159,7 +160,11 @@ def _build_input_data(kwargs: dict[str, Any]) -> dict[str, Any]:
     result = dict(kwargs)
     result['prompt'] = _extract_user_prompt(messages)
     result['messages'] = _format_messages(messages)
-    return {k: v for k, v in result.items() if v is not None}
+    captured = {k: v for k, v in result.items() if v is not None}
+    # Request kwargs can hold objects JSON cannot encode (e.g. httpx.Timeout).
+    # Stringify them here, otherwise the whole trace fails to serialize and is dropped.
+    sanitized: dict[str, Any] = json.loads(json.dumps(captured, default=str))
+    return sanitized
 
 
 def _extract_token_usage_dict(response: Any) -> dict[str, Any] | None:
